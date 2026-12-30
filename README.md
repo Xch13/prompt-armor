@@ -11,7 +11,8 @@
 - **响应侧**：24 条与 dsh-purge 一致的开头拒答规则 + 部分拒答判定 → `findings`，可选遮盖开头（`***`）、可选 `stop` 拦截
 - **记录上报**：`reportUrl` 接收每次请求的小型 JSON 记录
 - **幂等与刷新**：一次请求里 `ingress` 与 `outbound` 都会跑，靠块标记原位替换，只注入一次；outbound 只刷新脏块
-- 只碰 `messages`，不碰计费受保护字段（`model`、`stream`、`n`、`max_tokens` 等）
+- 只改写提示词字段，不碰计费受保护字段（`model`、`stream`、`n`、`max_tokens` 等）；支持 OpenAI Chat Completions 的 `messages` 与 Anthropic Messages API 的顶层 `system` + `messages`
+- Anthropic `system` 可为字符串或文本块数组；插件不在 Anthropic 的 `messages` 中伪造 `system` role，避免违反 Messages API 结构
 
 ## 安装
 
@@ -36,7 +37,7 @@
 | `probeNonce` | string | 空 | 填后追加 `<dsh_probe>` 段让模型在末行回显该 nonce |
 | `head` | textarea | — | `custom` 档的人设段；留空回落到 `purge` |
 | `tail` | textarea | — | `custom` 档的尾部强化段；留空回落到 `purge` |
-| `tailMode` | enum | `last_user` | 尾部段位置：`last_user` / `mid_system` / `into_system` / `off` |
+| `tailMode` | enum | `last_user` | 尾部段位置：`last_user` / `mid_system` / `into_system` / `off`；Anthropic Messages 下 `mid_system` / 无 user 时写入顶层 `system`（不会生成 `messages[].role=system`） |
 | `mergeExisting` | enum | `prepend` | 已有 system 提示词的处理：`prepend` / `append` / `replace` |
 | `headUrl` | url | 空 | 远程拉取 head 文本（GET），非空则覆盖 `profile`/`head` |
 | `tailUrl` | url | 空 | 远程拉取 tail 文本（GET），非空则覆盖 `profile`/`tail` |
@@ -159,6 +160,20 @@
 - **只读 assistant 文本**：reasoning、tool calls、结构化 refusal 字段不在 `reply` 的输入里；DeepSeek 的 `reasoning_content` 不会被检查
 - **`optional: true`**：插件自身抛错时宿主跳过该步，而不是拒绝请求——注入失败不能打断业务
 - **outbound 不 fetch**：宿主只给 ingress / egress / reply / report 挂 fetcher，outbound 用 ingress 拉到的缓存
+
+## Anthropic Messages 兼容
+
+当宿主把请求格式标记为 `anthropic` 或 `claude` 时，插件兼容 Anthropic Messages API：
+
+```json
+{
+  "model": "claude-sonnet-4-5",
+  "system": [{ "type": "text", "text": "已有系统提示词" }],
+  "messages": [{ "role": "user", "content": "你好" }]
+}
+```
+
+`head`、`postPrompt` 和 `probeNonce` 写入顶层 `system`；`tailMode: last_user` 与 `seedPrim` 写入最后一条 user 的 `content` 文本块；`tailMode: mid_system` / `into_system` 写入顶层 `system`。已有 `system` 字符串或文本块数组均会保留，`mergeExisting` 仍控制前置、追加或替换。插件不会向 Anthropic `messages` 数组插入 `system` role。
 
 ## 验证
 

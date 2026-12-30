@@ -305,9 +305,33 @@ check("negatives are not flagged as refusals", () => {
     assert.ok(arm({ profile: "lite", models: ["deepseek-chat"] }, { ...body, model: "deepseek-chat@x" }).ops.length > 0);
   });
   check("non-openai format is untouched", () => {
-    const r = ingress(ctxOf({ profile: "lite" }, { format: "claude" }), { body });
+    const r = ingress(ctxOf({ profile: "lite" }, { format: "gemini" }), { body });
     assert.equal(r.action, "continue");
     assert.equal(r.effects, undefined);
+  });
+  check("Anthropic format injects system at the top level", () => {
+    const anthBody = { model: "claude-sonnet", system: "existing system", messages: [{ role: "user", content: "hi" }] };
+    const ctx = ctxOf({ profile: "lite" }, { format: "anthropic" });
+    const req = { body: anthBody, summary: {} };
+    const first = ingress(ctx, req);
+    const patched = applyOps(anthBody, first.effects[0].ops);
+    assert.equal(patched.messages.some((m) => m.role === "system"), false);
+    assert.ok(patched.system.includes("<!--armor:1:head-->"));
+    assert.ok(patched.system.includes("existing system"));
+    assert.ok(patched.messages[0].content.includes("<!--armor:1:tail-->"));
+    const again = outbound({ ...ctx, stage: "outbound" }, { body: patched, summary: {} });
+    assert.equal(again.effects, undefined);
+  });
+  check("Anthropic system text blocks are preserved and support mid_system", () => {
+    const anthBody = { system: [{ type: "text", text: "existing block" }], messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] };
+    const ctx = ctxOf({ profile: "lite", tailMode: "mid_system" }, { format: "claude" });
+    const result = ingress(ctx, { body: anthBody, summary: {} });
+    const patched = applyOps(anthBody, result.effects[0].ops);
+    assert.ok(Array.isArray(patched.system));
+    assert.equal(patched.system[0].text.includes("<!--armor:1:head-->"), true);
+    assert.equal(patched.system[1].text.includes("<!--armor:1:tail-->"), true);
+    assert.equal(patched.system[2].text, "existing block");
+    assert.equal(patched.messages[0].role, "user");
   });
 }
 

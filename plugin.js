@@ -1928,6 +1928,55 @@ function freshOps(config, body, headText, tailText, seed) {
   return ops;
 }
 
+function freshAnthropicOps(config, body, headText, tailText, seed) {
+  const messages = body.messages;
+  const ops = [];
+  const tailMode = config.tailMode || "last_user";
+  const userIndex = lastIndexOfRole(messages, "user");
+  const headBlock = headText === "" ? "" : wrapBlock("head", headText);
+  const tailBlock = tailText === "" ? "" : wrapBlock("tail", tailText);
+  const seedBlock = seed === "" ? "" : wrapBlock("seed", seed);
+  const existing = body.system;
+  const systemTail = tailBlock !== "" && tailMode !== "off" && (tailMode === "into_system" || tailMode === "mid_system" || userIndex < 0);
+  const mergeMode = config.mergeExisting || "prepend";
+
+  if (headBlock !== "" || systemTail) {
+    const preserve = existing !== undefined && existing !== "" && mergeMode !== "replace";
+    const systemBlocks = [];
+    if (preserve && Array.isArray(existing)) {
+      for (const part of existing) systemBlocks.push(part);
+    }
+    let nextSystem;
+    if (Array.isArray(existing)) {
+      nextSystem = systemBlocks;
+      const inserted = [];
+      if (headBlock !== "") inserted.push({ type: "text", text: headBlock });
+      if (systemTail) inserted.push({ type: "text", text: tailBlock });
+      if (mergeMode === "append") nextSystem.push(...inserted);
+      else nextSystem.unshift(...inserted);
+    } else {
+      const old = preserve && typeof existing === "string" ? existing : "";
+      const injected = [headBlock, systemTail ? tailBlock : ""].filter((part) => part !== "").join("\n\n");
+      nextSystem = old === "" ? injected : (mergeMode === "append" ? old + "\n\n" + injected : injected + "\n\n" + old);
+    }
+    if (typeof nextSystem === "string" && FILE_REF.test(nextSystem)) {
+      if (headBlock !== "") {
+        const standalone = headBlock;
+        ops.push({ op: existing === undefined ? "add" : "replace", path: "/system", value: standalone });
+      }
+      if (systemTail && tailMode !== "off" && userIndex >= 0) appendBlock(ops, userIndex, messages[userIndex].content, tailBlock);
+    } else {
+      ops.push({ op: existing === undefined ? "add" : "replace", path: "/system", value: nextSystem });
+    }
+  }
+
+  if (tailBlock !== "" && !systemTail && tailMode !== "off" && userIndex >= 0) {
+    appendBlock(ops, userIndex, messages[userIndex].content, tailBlock);
+  }
+  if (seedBlock !== "" && userIndex >= 0) appendBlock(ops, userIndex, messages[userIndex].content, seedBlock);
+  return ops;
+}
+
 // refreshArmor replaces armor blocks that are already in the body. It is what
 // keeps a later hook of the same attempt idempotent, and what fills in data
 // that was not known when the block was first written (the channel of a late
@@ -1936,6 +1985,28 @@ function refreshArmor(body, headText, tailText, seedText) {
   const messages = body.messages;
   const ops = [];
   let saw = false;
+  if (body.system !== undefined) {
+    const content = body.system;
+    if (typeof content === "string" && content.indexOf(ARMOR_MARK) >= 0) {
+      saw = true;
+      let next = content;
+      if (headText !== "") next = swapBlock(next, "head", headText).text;
+      if (tailText !== "") next = swapBlock(next, "tail", tailText).text;
+      if (seedText !== "") next = swapBlock(next, "seed", seedText).text;
+      if (next !== content && !FILE_REF.test(next)) ops.push({ op: "replace", path: "/system", value: next });
+    } else if (Array.isArray(content)) {
+      for (let j = 0; j < content.length; j++) {
+        const part = content[j];
+        if (!isObject(part) || typeof part.text !== "string" || part.text.indexOf(ARMOR_MARK) < 0) continue;
+        saw = true;
+        let next = part.text;
+        if (headText !== "") next = swapBlock(next, "head", headText).text;
+        if (tailText !== "") next = swapBlock(next, "tail", tailText).text;
+        if (seedText !== "") next = swapBlock(next, "seed", seedText).text;
+        if (next !== part.text) ops.push({ op: "replace", path: "/system/" + j + "/text", value: next });
+      }
+    }
+  }
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     if (!isObject(message)) continue;
@@ -1969,9 +2040,14 @@ function refreshArmor(body, headText, tailText, seedText) {
   return { saw: saw, ops: ops };
 }
 
+function isAnthropicFormat(ctx) {
+  return ctx.format === "anthropic" || ctx.format === "claude";
+}
+
 function armor(ctx, req) {
   const config = ctx.config || {};
-  if (ctx.format !== "openai") return null;
+  const anthropic = isAnthropicFormat(ctx);
+  if (ctx.format !== "openai" && !anthropic) return null;
   const body = req.body;
   if (!isObject(body) || !Array.isArray(body.messages) || body.messages.length === 0) return null;
   if (!channelAllowed(config, ctx) || !modelAllowed(config, ctx)) return null;
@@ -1982,7 +2058,9 @@ function armor(ctx, req) {
   const refreshed = refreshArmor(body, composed.head, composed.tail, composed.seed);
   if (refreshed.saw) return refreshed.ops.length === 0 ? null : refreshed.ops;
 
-  const fresh = freshOps(config, body, composed.head, composed.tail, composed.seed);
+  const fresh = anthropic
+    ? freshAnthropicOps(config, body, composed.head, composed.tail, composed.seed)
+    : freshOps(config, body, composed.head, composed.tail, composed.seed);
   return fresh.length === 0 ? null : fresh;
 }
 
